@@ -1,3 +1,4 @@
+import { DEFAULT_SORT, sortItems, type SortOrder } from "./sort";
 import type { DavItem } from "./types";
 import { basename, hrefToPath, normalizePath } from "./paths";
 import { isHiddenName } from "./media";
@@ -34,7 +35,7 @@ function extractResponses(xml: string): string[] {
   return out;
 }
 
-export function parsePropfindXml(xml: string, origin: string, listedPath: string): DavItem[] {
+export function parsePropfindXml(xml: string, origin: string, listedPath: string, order: SortOrder = DEFAULT_SORT): DavItem[] {
   const current = normalizePath(listedPath);
   const items: DavItem[] = [];
   const seen = new Set<string>();
@@ -67,9 +68,5 @@ export function parsePropfindXml(xml: string, origin: string, listedPath: string
     });
   }
 
-  items.sort((a, b) => {
-    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
-  });
-  return items;
+  return sortItems(items, order);
 }

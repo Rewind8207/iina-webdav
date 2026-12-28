@@ -1,3 +1,4 @@
+import { DEFAULT_SORT, type SortOrder } from "./sort";
 import { base64Encode } from "./base64";
 import { debug, error as logError, warn } from "./debug";
 import { describeDavFailure, t } from "./i18n";
@@ -74,6 +75,7 @@ export async function listDirectory(
   cfg: ConnectionConfig,
   path: string,
   password: string,
+  order: SortOrder = DEFAULT_SORT,
 ): Promise<DavItem[]> {
   const { file, utils } = iina;
   const listedPath = normalizePath(path);
@@ -96,7 +98,7 @@ export async function listDirectory(
     throw new WebDavError(describeDavFailure(status, result.stderr || body), status);
   }
 
-  const items = parsePropfindXml(body, collectionUrl(cfg, "/").replace(/\/$/, ""), listedPath);
+  const items = parsePropfindXml(body, collectionUrl(cfg, "/").replace(/\/$/, ""), listedPath, order);
   debug("listed", listedPath, items.length, "items");
   return items;
 }
@@ -184,9 +186,10 @@ export async function downloadFile(
 
 export async function collectMedia(
   cfg: ConnectionConfig,
-  path: string,
+  paths: string[],
   password: string,
   recursive: boolean,
+  order: SortOrder,
 ): Promise<{ urls: string[]; truncated: boolean; dirSnapshots: Record<string, DirMediaSnapshot> }> {
   const urls: string[] = [];
   const dirSnapshots: Record<string, DirMediaSnapshot> = {};
@@ -198,36 +201,27 @@ export async function collectMedia(
       truncated = true;
       return;
     }
-    const items = await listDirectory(cfg, dir, password);
+    const items = await listDirectory(cfg, dir, password, order);
     if (snapshotCount < MAX_SNAPSHOT_DIRS) {
       dirSnapshots[dir] = snapshotDirectory(dir, items);
       snapshotCount += 1;
     }
-    const files = items.filter((item) => !item.isDir && isMediaFile(item.name));
-    const dirs = items.filter((item) => item.isDir);
-
-    files.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" }));
-    for (const fileItem of files) {
+    // Follow the displayed order, expanding each folder as one contiguous group.
+    for (const item of items) {
+      if (item.isDir ? !recursive || depth >= MAX_DIR_DEPTH : !isMediaFile(item.name)) continue;
       if (urls.length >= MAX_PLAYLIST_ITEMS) {
         truncated = true;
         return;
       }
-      urls.push(mediaUrl(cfg, fileItem.path));
-    }
-
-    if (!recursive || depth >= MAX_DIR_DEPTH) return;
-    dirs.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" }));
-    for (const dirItem of dirs) {
-      if (urls.length >= MAX_PLAYLIST_ITEMS) {
-        truncated = true;
-        return;
-      }
-      await walk(dirItem.path, depth + 1);
+      if (item.isDir) await walk(item.path, depth + 1);
+      else urls.push(mediaUrl(cfg, item.path));
     }
   }
 
-  debug("collectMedia start", path, recursive ? "recursive" : "flat");
-  await walk(normalizePath(path), 1);
+  for (const path of paths) {
+    await walk(normalizePath(path), 1);
+    if (truncated) break;
+  }
   debug("collectMedia done", urls.length, truncated ? "truncated" : "ok");
   return { urls, truncated, dirSnapshots };
 }

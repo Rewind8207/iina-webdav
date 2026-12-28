@@ -1,3 +1,4 @@
+import { DEFAULT_SORT, DirectorySorts, sortItems, type SortField, type SortOrder } from "../src/sort";
 import { EN, ZH, describeDavFailure, resolveLang, t } from "../src/i18n";
 import { base64Encode } from "../src/base64";
 import {
@@ -37,7 +38,7 @@ import {
   snapshotDirectory,
   tempSubtitlePath,
 } from "../src/subtitles";
-import { downloadFile, parseDownloadMetrics } from "../src/webdav";
+import { collectMedia, downloadFile, parseDownloadMetrics } from "../src/webdav";
 import type { ConnectionConfig, SavedConnection } from "../src/types";
 
 let failed = 0;
@@ -61,6 +62,56 @@ function eq<T>(actual: T, expected: T, message: string): void {
   failed += 1;
   console.error(`FAIL ${message}\n  expected ${JSON.stringify(expected)}\n  actual   ${JSON.stringify(actual)}`);
 }
+
+function testSorting(): void {
+  const row = (name: string, modified: string | null = null, isDir = false) =>
+    ({ name, modified, isDir, path: "/" + name, href: name, size: null });
+  const early = "2025-01-01T00:00:09Z";
+  const late = "2025-01-01T00:00:10Z";
+  const rows = [
+    row("Ep10", late), row("Folder10", early, true), row("Ep2", late), row("Folder2", late, true),
+  ];
+  const names = (field: SortField, direction: SortOrder["direction"]) =>
+    sortItems(rows.slice(), { field, direction }).map(item => item.name);
+  eq(names("name", "asc"), ["Folder2", "Folder10", "Ep2", "Ep10"], "natural ascending");
+  eq(names("name", "desc"), ["Folder10", "Folder2", "Ep10", "Ep2"], "natural descending");
+  rows.push(row("MissingB"), row("MissingA", "invalid"), row("MissingC", ""), row("Early", early),
+    row("DirInvalid", "invalid", true));
+  eq(names("modified", "asc"),
+    ["Folder10", "Folder2", "DirInvalid", "Early", "Ep2", "Ep10", "MissingA", "MissingB", "MissingC"],
+    "oldest first with second precision and missing dates last");
+  eq(names("modified", "desc"),
+    ["Folder2", "Folder10", "DirInvalid", "Ep2", "Ep10", "Early", "MissingA", "MissingB", "MissingC"],
+    "newest first with natural tie breaks and missing dates last");
+
+  const sorts = new DirectorySorts();
+  const newest = sorts.toggle("one", "/", "modified");
+  eq(newest, { field: "modified", direction: "desc" }, "modified starts newest first");
+  eq(sorts.get("one", "/child/deep/leaf"), newest, "inherit through unvisited folders");
+  eq(sorts.get("two", "/child"), DEFAULT_SORT, "servers are independent");
+  eq(sorts.toggle("one", "/child/", "name"), DEFAULT_SORT, "switch from inherited modified to name");
+  eq(sorts.get("one", "/child/deep/leaf"), DEFAULT_SORT, "nearest override updates visited descendants");
+  eq(sorts.get("one", "/child2/deep"), newest, "similar sibling names are independent");
+  eq(sorts.get("one", "/"), newest, "return restores parent order");
+  const oldest = sorts.toggle("one", "/", "modified");
+  eq(oldest, { field: "modified", direction: "asc" }, "toggle modified");
+  eq(sorts.get("one", "/child/deep/leaf"), DEFAULT_SORT, "ancestor changes respect overrides");
+  eq(sorts.toggle("one", "/child", "modified"), newest, "matching only the field keeps the override");
+  eq(sorts.toggle("one", "/child", "modified"), oldest, "matching both field and direction restores inheritance");
+  sorts.toggle("one", "/", "modified");
+  eq(sorts.get("one", "/child"), newest, "previously overridden folder follows parent again");
+  eq(sorts.get("one", "/child/deep/leaf"), newest, "restored inheritance reaches descendants");
+
+  eq(sorts.toggle("one", "/child", "modified"), oldest, "click reverses inherited direction");
+  sorts.toggle("one", "/", "modified");
+  sorts.toggle("one", "/", "modified");
+  eq(sorts.get("one", "/child/deep"), oldest, "temporary match caused by parent keeps child override");
+  eq(sorts.get("one", "/child2/deep"), newest, "sibling still follows root");
+  eq(newest.direction, "desc", "previous order snapshot stays immutable");
+  eq(sorts.toggle("one", "/", "name"), DEFAULT_SORT, "switch back to name");
+  eq(new DirectorySorts().get("one", "/child"), DEFAULT_SORT, "session reset");
+}
+testSorting();
 
 eq(resolveLang([]), "en", "empty locales is english");
 eq(resolveLang(["en"]), "en", "english");
@@ -618,6 +669,30 @@ async function runAsyncTests(): Promise<void> {
   const args3 = execCalls[2].args;
   assert(!args3.includes("-K"), "no -K for anonymous connection");
   assert(!args3.includes("-k"), "no -k when insecure is false");
+
+  // Simulate WebDAV listings with the newer folder and episode last on the wire.
+  const response = (path: string, day: number, folder = false) =>
+    `<response><href>${path}</href><resourcetype>${folder ? "<collection/>" : ""}</resourcetype>
+      <getlastmodified>2025-01-0${day}T00:00:00Z</getlastmodified></response>`;
+  const requests: string[] = [];
+  (globalThis as any).iina.utils.exec = async (_bin: string, args: string[]) => {
+    const dir = new URL(args[args.length - 1]).pathname;
+    requests.push(dir);
+    const folders = dir === "/" ? response("/A/", 1, true) + response("/B/", 2, true) : "";
+    const files = response(dir + "Ep2.mkv", 1) + response(dir + "Ep10.mkv", 2) + response(dir + "Ep2.srt", 3);
+    return { status: 0, stdout: folders + files + "\n__CURL_HTTP_CODE__:207", stderr: "" };
+  };
+  const newest = { field: "modified", direction: "desc" } as const;
+  const paths = (result: { urls: string[] }) => result.urls.map(url => new URL(url).pathname);
+  const flat = await collectMedia(anonCfg, ["/"], "", false, newest);
+  eq(paths(flat), ["/Ep10.mkv", "/Ep2.mkv"], "flat add follows modified order");
+  eq(requests, ["/"], "flat add skips subfolders");
+  const tree = await collectMedia(anonCfg, ["/"], "", true, newest);
+  eq(paths(tree), ["/B/Ep10.mkv", "/B/Ep2.mkv", "/A/Ep10.mkv", "/A/Ep2.mkv", "/Ep10.mkv", "/Ep2.mkv"],
+    "one order for the whole tree with contiguous folder groups");
+  const multiple = await collectMedia(anonCfg, ["/B", "/A"], "", false, DEFAULT_SORT);
+  eq(paths(multiple), ["/B/Ep2.mkv", "/B/Ep10.mkv", "/A/Ep2.mkv", "/A/Ep10.mkv"],
+    "selected folders retain display order and sort their contents");
 
   delete (globalThis as unknown as { iina?: unknown }).iina;
 }

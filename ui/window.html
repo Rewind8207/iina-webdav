@@ -66,9 +66,13 @@
 
     <section class="table" data-i18n-aria="directoryContents" aria-label="Directory contents">
       <div class="thead">
-        <div class="col name" data-i18n="name">Name</div>
+        <button type="button" class="col name sort" data-sort="name" disabled>
+          <span data-i18n="name">Name</span><span class="arrow"></span>
+        </button>
         <div class="col size" data-i18n="size">Size</div>
-        <div class="col modified" data-i18n="modified">Modified</div>
+        <button type="button" class="col modified sort" data-sort="modified" disabled>
+          <span data-i18n="modified">Modified</span><span class="arrow"></span>
+        </button>
       </div>
       <div class="tbody" id="list" role="listbox" aria-multiselectable="true" tabindex="0">
         <div class="empty" id="empty">

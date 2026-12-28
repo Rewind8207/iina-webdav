@@ -27,6 +27,7 @@
   var items = [];
   var selected = [];
   var anchorIndex = 0;
+  var sortButtons = document.querySelectorAll(".thead .sort");
   var hasSavedPassword = false;
   var servers = [];
   var lang = "en";
@@ -302,7 +303,11 @@
   }
 
   function renderList(nextItems) {
+    var anchor = items[anchorIndex];
     items = nextItems || [];
+    anchorIndex = anchor ? Math.max(0, items.findIndex(function (item) {
+      return item.path === anchor.path;
+    })) : 0;
     selected = selected.filter(function (path) {
       return itemByPath(path);
     });
@@ -357,18 +362,22 @@
   }
 
   function addSelected() {
-    var files = [];
-    var dirs = [];
-    for (var i = 0; i < selected.length; i++) {
-      var item = itemByPath(selected[i]);
-      if (!item) continue;
-      if (item.isDir) dirs.push(item.path);
-      else if (item.isMedia) files.push(item.path);
+    if (selected.length) post("add-items", { paths: selected.slice(), recursive: recursiveEl.checked });
+  }
+
+  function updateSort(order) {
+    for (var i = 0; i < sortButtons.length; i++) {
+      var button = sortButtons[i];
+      button.disabled = !connected;
+      var active = button.getAttribute("data-sort") === order.field;
+      button.querySelector(".arrow").textContent = active ? (order.direction === "asc" ? "↑" : "↓") : "";
     }
-    if (files.length) post("add-items", { paths: files });
-    for (var d = 0; d < dirs.length; d++) {
-      post("add-folder", { path: dirs[d], recursive: recursiveEl.checked });
-    }
+  }
+
+  for (var i = 0; i < sortButtons.length; i++) {
+    sortButtons[i].addEventListener("click", function () {
+      post("sort", { field: this.getAttribute("data-sort") });
+    });
   }
 
   form.addEventListener("submit", function (event) {
@@ -409,7 +418,7 @@
 
   addSelectedBtn.addEventListener("click", addSelected);
   addFolderBtn.addEventListener("click", function () {
-    post("add-folder", { path: currentPath, recursive: recursiveEl.checked });
+    post("add-items", { recursive: recursiveEl.checked });
   });
 
   listEl.addEventListener("keydown", function (event) {
@@ -476,6 +485,8 @@
   });
 
   onMessage("connected", function (data) {
+    selected = [];
+    items = [];
     connected = true;
     if (data && data.connection) applyConnection(data.connection);
     renderServers(data && data.servers, data && data.serverId);
@@ -494,6 +505,7 @@
     parentPath = data && data.parent;
     pathEl.value = currentPath;
     renderCrumbs(currentPath);
+    updateSort(data.sort);
     renderList((data && data.items) || []);
     syncButtons();
     listEl.focus();

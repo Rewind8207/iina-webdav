@@ -14,7 +14,8 @@ import {
 } from "./connections";
 import { debug, describeConn, error as logError, warn } from "./debug";
 import { allStrings, pluginLang, t } from "./i18n";
-import { formatModified, formatSize, isMediaFile } from "./media";
+import { DirectorySorts, sortItems, type SortField, type SortOrder } from "./sort";
+import { formatModified, formatSize, isMediaFile, MAX_PLAYLIST_ITEMS } from "./media";
 import { basename, collectionUrl, mediaUrl, normalizePath, originOf, parentPath, parsePastedLocation, titleFromUrl } from "./paths";
 import { snapshotDirectory } from "./subtitles";
 import { collectMedia, listDirectory, WebDavError } from "./webdav";
@@ -29,6 +30,8 @@ interface PlayerHello {
 const players = new Map<string, number>();
 let active: ConnectionConfig | null = null;
 let activePassword = "";
+const sorts = new DirectorySorts();
+let currentItems: DavItem[] = [];
 let currentPath = "/";
 let currentDirSnapshot: { path: string; snapshot: DirMediaSnapshot } | null = null;
 
@@ -161,19 +164,31 @@ function serializeItems(items: DavItem[]) {
   }));
 }
 
-async function browse(path: string): Promise<void> {
-  if (!active) throw new Error(t("notConnected"));
-  const listed = normalizePath(path);
-  send("status", { text: t("listing"), error: false, loading: true });
-  const items = await listDirectory(active, listed, activePassword);
-  currentPath = listed;
-  currentDirSnapshot = { path: listed, snapshot: snapshotDirectory(listed, items) };
+function showListing(cfg: ConnectionConfig, path: string, items: DavItem[], order: SortOrder): void {
+  // A header click may have changed the order while a refresh was in flight.
+  const latest = sorts.get(connectionId(cfg), path);
+  if (latest !== order) sortItems(items, latest);
+  currentPath = path;
+  currentItems = items;
+  currentDirSnapshot = { path, snapshot: snapshotDirectory(path, items) };
   send("listing", {
-    path: listed,
-    parent: listed === "/" ? null : parentPath(listed),
-    origin: originOf(active),
+    path,
+    parent: path === "/" ? null : parentPath(path),
+    origin: originOf(cfg),
+    sort: latest,
     items: serializeItems(items),
   });
+}
+
+async function browse(path: string): Promise<void> {
+  if (!active) throw new Error(t("notConnected"));
+  const cfg = active;
+  const listed = normalizePath(path);
+  send("status", { text: t("listing"), error: false, loading: true });
+  const order = sorts.get(connectionId(cfg), listed);
+  const items = await listDirectory(cfg, listed, activePassword, order);
+  if (cfg !== active) return;
+  showListing(cfg, listed, items, order);
   send("status", {
     text: t("itemCount", { count: items.length, where: `${originOf(active)}${listed === "/" ? "/" : listed}` }),
     error: false,
@@ -247,12 +262,11 @@ function attachWindowHandlers(): void {
       debug("connect", describeConn(cfg), password ? "password=yes" : "password=no");
       send("status", { text: t("connecting"), error: false, loading: true });
       const listed = normalizePath(cfg.path);
-      const items = await listDirectory(cfg, listed, password);
+      const order = sorts.get(connectionId(cfg), listed);
+      const items = await listDirectory(cfg, listed, password, order);
       debug("listed ok", listed, items.length);
       active = cfg;
       activePassword = password;
-      currentPath = listed;
-      currentDirSnapshot = { path: listed, snapshot: snapshotDirectory(listed, items) };
       try {
         saveConnection(cfg);
         debug("connection saved");
@@ -270,12 +284,7 @@ function attachWindowHandlers(): void {
       broadcastConnection(cfg);
       const servers = serverViews(rememberSavedConnection(cfg));
       send("connected", { connection: cfg, url: collectionUrl(cfg, listed), serverId: connectionId(cfg), servers });
-      send("listing", {
-        path: listed,
-        parent: listed === "/" ? null : parentPath(listed),
-        origin: originOf(cfg),
-        items: serializeItems(items),
-      });
+      showListing(cfg, listed, items, order);
       send("status", {
         text: t("itemCount", { count: items.length, where: `${originOf(cfg)}${listed === "/" ? "/" : listed}` }),
         error: false,
@@ -316,48 +325,50 @@ function attachWindowHandlers(): void {
     }
   });
 
-  standaloneWindow.onMessage("add-items", async (data: { paths: string[] }) => {
-    try {
-      if (!active) throw new Error(t("notConnected"));
-      const paths = data.paths || [];
-      if (paths.length === 0) {
-        send("status", { text: t("noPlayableMedia"), error: true, loading: false });
-        return;
-      }
-      const items = paths.map((path) => ({
-        url: mediaUrl(active as ConnectionConfig, path),
-        title: basename(path),
-      }));
-      debug("add-items", items.length);
-      const snapshots = currentDirSnapshot ? { [currentDirSnapshot.path]: currentDirSnapshot.snapshot } : undefined;
-      await dispatchPlay(items, "append", snapshots);
-      send("status", {
-        text: t("addedItems", { count: items.length, title: items[0] ? items[0].title : "" }),
-        error: false,
-        loading: false,
-      });
-    } catch (error) {
-      logError("add-items failed", errorText(error));
-      send("status", { text: errorText(error), error: true, loading: false });
-    }
+  standaloneWindow.onMessage("sort", (data: { field: SortField }) => {
+    if (!active || (data.field !== "name" && data.field !== "modified")) return;
+    const order = sorts.toggle(connectionId(active), currentPath, data.field);
+    showListing(active, currentPath, sortItems(currentItems, order), order);
   });
 
-  standaloneWindow.onMessage("add-folder", async (data: { path?: string; recursive?: boolean }) => {
+  standaloneWindow.onMessage("add-items", async (data: { paths?: string[]; recursive: boolean }) => {
     try {
       if (!active) throw new Error(t("notConnected"));
-      const target = normalizePath(data.path || currentPath);
-      send("status", {
-        text: data.recursive ? t("scanningSubfolders") : t("collectingMedia"),
-        error: false,
-        loading: true,
-      });
-      debug("add-folder", target, data.recursive ? "recursive" : "flat");
-      const { urls, truncated, dirSnapshots } = await collectMedia(active, target, activePassword, Boolean(data.recursive));
-      if (urls.length === 0) {
+      const cfg = active;
+      const order = sorts.get(connectionId(cfg), currentPath);
+      const selected = new Set(data.paths);
+      const chosen = currentItems.filter(item => selected.has(item.path));
+      const folders = data.paths ? chosen.filter(item => item.isDir).map(item => item.path) : [currentPath];
+      const files = chosen.filter(item => !item.isDir && isMediaFile(item.name));
+      const entries: PlaylistEntry[] = [];
+      const dirSnapshots: Record<string, DirMediaSnapshot> = {};
+      if (files.length && currentDirSnapshot) {
+        dirSnapshots[currentDirSnapshot.path] = currentDirSnapshot.snapshot;
+      }
+      let truncated = false;
+      if (folders.length) {
+        send("status", {
+          text: data.recursive ? t("scanningSubfolders") : t("collectingMedia"),
+          error: false,
+          loading: true,
+        });
+        const result = await collectMedia(cfg, folders, activePassword, data.recursive, order);
+        if (cfg !== active) return;
+        entries.push(...toEntries(result.urls));
+        truncated = result.truncated;
+        Object.assign(dirSnapshots, result.dirSnapshots);
+      }
+      for (const item of files) {
+        if (entries.length >= MAX_PLAYLIST_ITEMS) {
+          truncated = true;
+          break;
+        }
+        entries.push({ url: mediaUrl(cfg, item.path), title: basename(item.path) });
+      }
+      if (!entries.length) {
         send("status", { text: t("noPlayableMedia"), error: true, loading: false });
         return;
       }
-      const entries = toEntries(urls);
       await dispatchPlay(entries, "append", dirSnapshots);
       send("status", {
         text: t(truncated ? "addedItemsTruncated" : "addedItems", {
